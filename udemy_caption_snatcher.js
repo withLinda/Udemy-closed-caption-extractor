@@ -7,6 +7,10 @@
     err:  (...a) => console.error('%c[Udemy CC]%c', 'color:#fff;background:#ef4444;padding:2px 4px;border-radius:3px', '', ...a),
   };
 
+  // Defaults (keep concurrency conservative to minimize browser throttling)
+  const DEFAULT_FETCH_CONCURRENCY = 1;     // scan lectures (API fetches)
+  const DEFAULT_DOWNLOAD_CONCURRENCY = 3;  // caption downloads
+
   if (window.__UDEMY_CC_RUNNING__) {
     log.warn('Already running. Reload the page to restart.');
     return;
@@ -70,8 +74,9 @@
     downloadText('udemy_lectures.html', `${head}<table>${thead}${tbody}</table>`, 'text/html');
   }
 
-  function setProgress(done, total) {
-    const p = document.querySelector(`#${PANEL_ID} .udcc-progress`);
+  // Generic progress setter; `which` is 'scan' or 'dl'
+  function setProgress(which, done, total) {
+    const p = document.querySelector(`#${PANEL_ID} .udcc-progress-${which}`);
     if (!p) return;
     const pct = total ? Math.floor((done/total)*100) : 0;
     p.querySelector('.bar').style.width = pct + '%';
@@ -88,6 +93,65 @@
     if (clean.endsWith('.srt') || /\.srt$/i.test(title)) return 'srt';
     if (clean.endsWith('.vtt') || /\.vtt$/i.test(title)) return 'vtt';
     return 'vtt';
+  }
+
+  // Detect File System Access API support
+  function supportsFS() {
+    return !!(window.showDirectoryPicker && window.FileSystemWritableFileStream);
+  }
+
+  // Pick a target folder
+  async function pickDirectory() {
+    try {
+      const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      return handle;
+    } catch (e) {
+      log.warn('Folder pick canceled or not available:', e);
+      return null;
+    }
+  }
+
+  // Write a Response stream to a file via FS API
+  async function writeResponseToFile(dirHandle, filename, resp) {
+    const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
+    const writable = await fileHandle.createWritable();
+    // Stream to disk if possible
+    if (resp.body && writable.write) {
+      await resp.body.pipeTo(writable);
+    } else {
+      const blob = await resp.blob();
+      await writable.write(blob);
+      await writable.close();
+    }
+  }
+
+  // Backoff helper (exponential with jitter)
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+  async function withBackoff(task, tries = 5, base = 500) {
+    let attempt = 0;
+    while (true) {
+      try { return await task(); }
+      catch (e) {
+        attempt++;
+        if (attempt >= tries) throw e;
+        const delay = base * Math.pow(2, attempt - 1) + Math.floor(Math.random()*250);
+        await sleep(delay);
+      }
+    }
+  }
+
+  // Safer anchor download fallback (longer revoke delay)
+  async function downloadViaAnchor(url, filename) {
+    // This path is a last resort; may be blocked/throttled by the browser.
+    const res = await fetch(url, { credentials: 'omit', mode: 'cors' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl; a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(blobUrl); a.remove(); }, 10000); // 10s, not 1s
   }
 
   // ---------- UI helpers ----------
@@ -122,14 +186,26 @@
         padding:6px 10px;color:#5C6A72;cursor:pointer
       }
       #${PANEL_ID} .udcc-actions button:hover{filter:none;background:#F8F5E4}
+
+      /* Colorful accents from Everforest (light hard) */
+      #${PANEL_ID} #udcc-export-csv{ background:#E9F0E9; color:#3A94C5; }   /* blue tint */
+      #${PANEL_ID} #udcc-export-html{ background:#FAEDCD; color:#DFA000; }  /* yellow tint */
+      #${PANEL_ID} #udcc-download-all{ background:#ECF5ED; color:#8DA101; } /* green tint */
+      #${PANEL_ID} #udcc-cancel{ background:#FCECED; color:#F85552; }       /* red tint */
+      #${PANEL_ID} .udcc-actions button:disabled{ opacity:.5; cursor:not-allowed }
       #${PANEL_ID} .udcc-actions input[type=number]{
         width:64px;background:#FFFBEF;border:1px solid #E8E5D5;border-radius:6px;
         color:#5C6A72;padding:4px 6px
       }
+      #${PANEL_ID} .udcc-progress-group{display:flex;flex-direction:column;gap:6px;flex:1}
       #${PANEL_ID} .udcc-progress{display:flex;align-items:center;gap:8px;width:100%}
+      #${PANEL_ID} .udcc-progress .label{min-width:64px;font-weight:600;color:#708089}
       #${PANEL_ID} .udcc-progress .barwrap{flex:1;height:6px;background:#E8E5D5;border-radius:999px;overflow:hidden}
-      #${PANEL_ID} .udcc-progress .bar{height:100%;width:0%;background:#8DA101}
+      #${PANEL_ID} .udcc-progress .bar{height:100%;width:0%}
+      #${PANEL_ID} .udcc-progress-scan .bar{background:#3A94C5}  /* blue */
+      #${PANEL_ID} .udcc-progress-dl .bar{background:#8DA101}    /* green */
       #${PANEL_ID} .udcc-progress .txt{font-variant-numeric:tabular-nums;color:#829181}
+      #${PANEL_ID} .udcc-ready{color:#8DA101;font-weight:700}
       #${PANEL_ID} .udcc-body{overflow:auto}
       #${PANEL_ID} .udcc-close{background:transparent;border:none;color:#829181;font-size:20px;cursor:pointer}
       #${PANEL_ID} table{width:100%;border-collapse:collapse}
@@ -155,16 +231,27 @@
           <button class="udcc-close" aria-label="Close" title="Close">&times;</button>
         </div>
         <div class="udcc-actions">
-          <button id="udcc-export-csv" title="Export table as CSV">Export CSV</button>
-          <button id="udcc-export-html" title="Export table as HTML">Export HTML</button>
-          <button id="udcc-download-all" title="Download all detected caption files">Download All Captions</button>
+          <button id="udcc-export-csv" title="Export table as CSV" disabled>Export CSV</button>
+          <button id="udcc-export-html" title="Export table as HTML" disabled>Export HTML</button>
+          <button id="udcc-download-all" title="Download all detected caption files" disabled>Download All Captions</button>
+          <button id="udcc-pick-folder" title="Choose download folder">Pick Folder</button>
+          <button id="udcc-retry-failed" title="Retry failed downloads" disabled>Retry Failed</button>
           <label>Concurrency
-            <input id="udcc-concurrency" type="number" min="1" max="15" value="5"/>
+            <input id="udcc-concurrency" type="number" min="1" max="15" value="3"/>
           </label>
           <button id="udcc-cancel" title="Cancel ongoing downloads">Cancel</button>
-          <div class="udcc-progress" style="width:100%">
-            <div class="barwrap"><div class="bar"></div></div>
-            <div class="txt">0/0 (0%)</div>
+          <div class="udcc-progress-group" style="width:100%">
+            <div class="udcc-progress udcc-progress-scan" title="Scanning lectures">
+              <span class="label">Scan</span>
+              <div class="barwrap"><div class="bar"></div></div>
+              <div class="txt">0/0 (0%)</div>
+            </div>
+            <div class="udcc-progress udcc-progress-dl" title="Caption downloads">
+              <span class="label">Captions</span>
+              <div class="barwrap"><div class="bar"></div></div>
+              <div class="txt">0/0 (0%)</div>
+            </div>
+            <div class="udcc-ready" hidden>Ready ✓</div>
           </div>
         </div>
         <div class="udcc-body">
@@ -175,7 +262,9 @@
                 <th>ID</th>
                 <th>Title</th>
                 <th>Learn URL</th>
-                <th>Caption API URL</th>
+                <th>Lecture API URL</th>
+                <th>Captions (per-track)</th>
+                <th>Status</th>
               </tr>
             </thead>
             <tbody></tbody>
@@ -205,7 +294,19 @@
         aApi.textContent = apiUrl;
         td5.appendChild(aApi);
 
-        tr.append(td1, td2, td3, td4, td5);
+        // New cell: list caption track URLs (if available)
+        const td6 = document.createElement('td');
+        td6.innerHTML = '<em>pending scan…</em>'; // will be populated after scan
+        // New cell: status
+        const td7 = document.createElement('td');
+        td7.innerHTML = ''; // will be populated with per-track checkboxes/status
+
+        tr.append(td1, td2, td3, td4, td5, td6, td7);
+
+        // Store element refs so we can update after scan
+        it._tdCaptions = td6;
+        it._tdStatus = td7;
+
         tbody.appendChild(tr);
       }
 
@@ -214,6 +315,8 @@
       const btnHTML = panel.querySelector('#udcc-export-html');
       const btnDL = panel.querySelector('#udcc-download-all');
       const btnCancel = panel.querySelector('#udcc-cancel');
+      const btnPick = panel.querySelector('#udcc-pick-folder');
+      const btnRetry = panel.querySelector('#udcc-retry-failed');
       const inputConc = panel.querySelector('#udcc-concurrency');
 
       btnCSV?.addEventListener('click', () => {
@@ -222,12 +325,31 @@
       btnHTML?.addEventListener('click', () => {
         exportHTML(tableRowsForExport(STATE.courseId, STATE.items));
       });
-      btnDL?.addEventListener('click', () => {
-        const n = Math.min(15, Math.max(1, Number(inputConc?.value || 5)));
+      btnDL?.addEventListener('click', async () => {
+        const n = Math.min(15, Math.max(1, Number(inputConc?.value || 3))); // default 3
         STATE.cancelFlag = false;
-        downloadAllCaptions(n);
+        if (supportsFS() && !STATE.dirHandle) {
+          STATE.dirHandle = await pickDirectory();
+          if (!STATE.dirHandle) {
+            log.warn('No folder selected; falling back to multi-download mode (may be throttled)');
+          }
+        }
+        await downloadAllCaptions(n);
       });
       btnCancel?.addEventListener('click', () => { STATE.cancelFlag = true; });
+
+      btnPick?.addEventListener('click', async () => {
+        const handle = await pickDirectory();
+        if (handle) {
+          STATE.dirHandle = handle;
+          log.info('Download folder selected.');
+        }
+      });
+
+      btnRetry?.addEventListener('click', () => {
+        STATE.cancelFlag = false;
+        retryFailed();
+      });
     } catch (e) { log.warn('UI build failed:', e); }
   }
   // ---------- end UI helpers ----------
@@ -246,32 +368,32 @@
     };
     return (fn) => new Promise((resolve, reject) => { q.push({ fn, resolve, reject }); next(); });
   };
-  const withConcurrency = pLimit(5);
+  // Concurrency for scanning lectures
+  const withConcurrency = pLimit(DEFAULT_FETCH_CONCURRENCY);
 
   const STATE = {
     courseId: null,
     items: [],
     results: [],      // { it, captions:[{title,url}], u, status }
-    cancelFlag: false
+    cancelFlag: false,
+    dirHandle: null,              // chosen directory handle (FS Access API)
+    trackStates: new Map(),       // key -> { status: 'pending'|'saved'|'failed', filename, url }
+    tracks: [],                   // flat list of tracks with resolved filenames
   };
 
   async function downloadFromUrl(url, filename) {
-    try {
-      const sameOrigin = !isCrossOrigin(url);
-      const res = await fetch(url, sameOrigin ? { credentials: 'include' } : { credentials: 'omit', mode: 'cors' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const blob = await res.blob();
-      const a = document.createElement('a');
-      const blobUrl = URL.createObjectURL(blob);
-      a.href = blobUrl; a.download = filename;
-      document.body.appendChild(a); a.click();
-      setTimeout(() => { URL.revokeObjectURL(blobUrl); a.remove(); }, 1000);
-    } catch (e) {
-      log.warn('Fetch failed, falling back to direct link for', url, e);
-      const a = document.createElement('a');
-      a.href = url; a.download = filename; a.target = '_blank';
-      document.body.appendChild(a); a.click(); a.remove();
+    // Prefer FS API to avoid multiple-download blocking
+    if (supportsFS() && STATE.dirHandle) {
+      return await withBackoff(async () => {
+        const resp = await fetch(url, { credentials: 'omit', mode: 'cors' });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        await writeResponseToFile(STATE.dirHandle, filename, resp);
+      });
     }
+    // Fallback to anchor+blob; remove iframe/new-tab fallback (unreliable for inline VTT)
+    return await withBackoff(async () => {
+      await downloadViaAnchor(url, filename);
+    });
   }
 
   function findExistingLandingComponentsUrl() {
@@ -427,26 +549,58 @@
 
   async function downloadAllCaptions(limit) {
     try {
-      const tracks = [];
-      for (const r of STATE.results) {
-        if (!r?.captions?.length) continue;
-        r.captions.forEach((track, i) => {
-          const ext = guessExt(track.url, track.title);
-          const base = r.it.title + (r.captions.length > 1 ? ` [track-${i+1}]` : '');
-          tracks.push({ url: track.url, filename: sanitize(base, ext) });
-        });
-      }
+      const pending = STATE.tracks.filter(t => (STATE.trackStates.get(t.key)?.status || 'pending') !== 'saved');
       let done = 0;
-      setProgress(0, tracks.length);
+      setProgress('dl', 0, STATE.tracks.length);
       const limitQ = pLimit(limit);
-      await Promise.all(tracks.map(t => limitQ(async () => {
+
+      await Promise.all(pending.map(t => limitQ(async () => {
         if (STATE.cancelFlag) return;
-        await downloadFromUrl(t.url, t.filename);
-        done++; setProgress(done, tracks.length);
+        const st = STATE.trackStates.get(t.key) || { status: 'pending' };
+        try {
+          await downloadFromUrl(t.url, t.filename);
+          st.status = 'saved';
+        } catch (e) {
+          log.warn('Download failed for', t.filename, e);
+          st.status = 'failed';
+        }
+        STATE.trackStates.set(t.key, st);
+        // Update UI checkbox/label for this track
+        const input = document.querySelector(`input[data-track="${CSS.escape(t.key)}"]`);
+        if (input) {
+          const label = input.closest('label');
+          if (st.status === 'saved') { input.checked = true; input.disabled = true; label.style.color = '#8DA101'; label.innerHTML = label.innerHTML.replace(/ — (pending|failed)/, ' — saved'); }
+          if (st.status === 'failed') { input.checked = false; input.disabled = false; label.style.color = '#F85552'; label.innerHTML = label.innerHTML.replace(/ — (pending|saved)/, ' — failed'); }
+        }
+        done++; setProgress('dl', done, STATE.tracks.length);
+        STATE._savePersist?.();
       })));
+
+      // Enable retry if anything failed
+      const anyFailed = Array.from(STATE.trackStates.values()).some(s => s.status === 'failed');
+      document.querySelector('#udcc-retry-failed')?.toggleAttribute('disabled', !anyFailed);
     } catch (e) {
       log.warn('Batch download error:', e);
     }
+  }
+
+  async function retryFailed() {
+    const failed = STATE.tracks.filter(t => (STATE.trackStates.get(t.key)?.status) === 'failed');
+    if (!failed.length) return;
+    const n = Math.min(15, Math.max(1, Number(document.querySelector('#udcc-concurrency')?.value || 3)));
+    STATE.cancelFlag = false;
+    // Temporarily mark them pending in UI
+    for (const t of failed) {
+      const s = STATE.trackStates.get(t.key); s.status = 'pending'; STATE.trackStates.set(t.key, s);
+      const input = document.querySelector(`input[data-track="${CSS.escape(t.key)}"]`);
+      if (input) {
+        const label = input.closest('label');
+        label.style.color = '#708089';
+        label.innerHTML = label.innerHTML.replace(/ — (saved|failed)/, ' — pending');
+      }
+    }
+    STATE._savePersist?.();
+    await downloadAllCaptions(n);
   }
 
   (async function run() {
@@ -474,17 +628,101 @@
         }
       });
 
+      // Scan progress
+      let scanDone = 0;
+      setProgress('scan', 0, items.length);
       const results = [];
-      await Promise.all(jobs.map(j => withConcurrency(async () => { results.push(await j()); })));
+      await Promise.all(jobs.map(j => withConcurrency(async () => {
+        const r = await j();
+        results.push(r);
+        scanDone++;
+        setProgress('scan', scanDone, items.length);
+      })));
 
       // Cache for UI actions
       STATE.courseId = courseId;
       STATE.items = items;
       STATE.results = results;
 
+      // Build track list
+      const idxMap = new Map(STATE.items.map((it, i) => [it.id, (it.object_index ?? (i+1))]));
+      const tracks = [];
+      for (const r of STATE.results) {
+        const list = r?.captions || [];
+        list.forEach((track, i) => {
+          const ext = guessExt(track.url, track.title);
+          const idx = String(idxMap.get(r.it.id) || 0).padStart(3,'0');
+          const base = `${idx} - ${r.it.title}${list.length > 1 ? ` [track-${i+1}]` : ''}`;
+          const filename = sanitize(base, ext);
+          const key = `${r.it.id}:${i}`;
+          tracks.push({ key, it: r.it, url: track.url, filename });
+        });
+      }
+      STATE.tracks = tracks;
+
+      // Load persisted statuses
+      const persistKey = `udcc:${STATE.courseId}`;
+      let persisted = {};
+      try { persisted = JSON.parse(localStorage.getItem(persistKey) || '{}'); } catch {}
+      for (const t of tracks) {
+        const prev = persisted[t.key];
+        STATE.trackStates.set(t.key, { status: prev?.status || 'pending', filename: t.filename, url: t.url });
+      }
+
+      // Populate per-row "Captions" and "Status" cells
+      const rByLecture = new Map();
+      for (const t of tracks) {
+        if (!rByLecture.has(t.it.id)) rByLecture.set(t.it.id, []);
+        rByLecture.get(t.it.id).push(t);
+      }
+      for (const it of STATE.items) {
+        const tlist = rByLecture.get(it.id) || [];
+        // Captions cell
+        if (it._tdCaptions) {
+          if (!tlist.length) { it._tdCaptions.innerHTML = '<span style="color:#999">none</span>'; }
+          else {
+            it._tdCaptions.innerHTML = tlist.map(t => {
+              return `<div><a href="${escapeHtml(t.url)}" target="_blank" rel="noreferrer noopener">${escapeHtml(t.url)}</a></div>`;
+            }).join('');
+          }
+        }
+        // Status cell with checkboxes
+        if (it._tdStatus) {
+          it._tdStatus.innerHTML = tlist.map(t => {
+            const st = STATE.trackStates.get(t.key)?.status || 'pending';
+            const checked = st === 'saved' ? 'checked' : '';
+            const cls = st === 'failed' ? ' style="color:#F85552"' : (st === 'saved' ? ' style="color:#8DA101"' : '');
+            return `<label${cls}><input type="checkbox" data-track="${t.key}" ${checked} disabled /> ${escapeHtml(t.filename)} — ${st}</label>`;
+          }).join('<br>');
+        }
+      }
+
+      // Enable Retry if any failed
+      const anyFailed = Array.from(STATE.trackStates.values()).some(s => s.status === 'failed');
+      document.querySelector('#udcc-retry-failed')?.toggleAttribute('disabled', !anyFailed);
+
+      // Update progress bars to reflect track count
+      setProgress('dl', 0, tracks.length);
+
+      // Persist helper
+      function savePersist() {
+        const dump = {};
+        for (const [k, v] of STATE.trackStates.entries()) dump[k] = { status: v.status };
+        localStorage.setItem(persistKey, JSON.stringify(dump));
+      }
+      STATE._savePersist = savePersist;
+
       const withCaps = results.filter(r => r.captions.length).length;
       const miss = results.length - withCaps;
-      setProgress(0, withCaps); // initialize progress bar target to lectures with captions
+      // Mark scan ready in UI; enable actions
+      try {
+        const panel = document.getElementById(PANEL_ID);
+        panel?.querySelector('#udcc-export-csv')?.removeAttribute('disabled');
+        panel?.querySelector('#udcc-export-html')?.removeAttribute('disabled');
+        panel?.querySelector('#udcc-download-all')?.removeAttribute('disabled');
+        const readyEl = panel?.querySelector('.udcc-ready');
+        if (readyEl) readyEl.hidden = false;
+      } catch {}
       log.info('Summary (ready):', {
         courseId,
         lecturesTotal: items.length,
